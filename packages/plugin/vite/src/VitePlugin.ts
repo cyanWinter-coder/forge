@@ -13,6 +13,7 @@ import { Listr, PRESET_TIMER } from 'listr2';
 import * as vite from 'vite';
 
 import { viteDevServerUrls } from './config/vite.base.config.js';
+import DevLifecycle from './DevLifecycle.js';
 import ViteConfigGenerator from './ViteConfig.js';
 
 import type { VitePluginBuildConfig, VitePluginConfig } from './Config.js';
@@ -204,9 +205,11 @@ export default class VitePlugin extends PluginBase<VitePluginConfig> {
 
   private configGeneratorCache!: ViteConfigGenerator;
 
-  private watchChildren: ChildProcess[] = [];
-
-  private servers: vite.ViteDevServer[] = [];
+  /**
+   * Every long-lived dev resource (renderer dev servers, main/preload watch
+   * subprocesses), each tagged with the generation of its target.
+   */
+  private devLifecycle = new DevLifecycle();
 
   init = (dir: string): void => {
     this.setDirectories(dir);
@@ -243,38 +246,20 @@ export default class VitePlugin extends PluginBase<VitePluginConfig> {
           d(`preStart: removing old content from ${this.baseDir}`);
           await fs.rm(this.baseDir, { recursive: true, force: true });
 
-          return task?.newListr(
-            [
-              {
-                title:
-                  'Launching Vite dev servers for renderer process code...',
-                task: async (_ctx, task) => {
-                  const result = await this.launchRendererDevServers(task);
-                  task.title =
-                    'Launched Vite dev servers for renderer process code';
-                  return result;
-                },
-                rendererOptions: {
-                  persistentOutput: true,
-                  timer: { ...PRESET_TIMER },
-                },
-              },
-              // The main process depends on the `server.port` of the renderer process, so the renderer process is run first.
-              {
-                title: 'Building main process and preload bundles...',
-                task: async (_ctx, task) => {
-                  const result = await this.build(task);
-                  task.title = 'Built main process and preload bundles';
-                  return result;
-                },
-                rendererOptions: {
-                  persistentOutput: true,
-                  timer: { ...PRESET_TIMER },
-                },
-              },
-            ],
-            { concurrent: false },
-          );
+          try {
+            return this.createPreStartTasks(
+              task,
+              (subtask) => this.launchRendererDevServers(subtask),
+              (subtask) => this.build(subtask),
+            );
+          } catch (err) {
+            // createPreStartTasks only rejects before building its Listr (a
+            // failure loading renderer configs, for instance). A failure inside
+            // the nested tasks is handled by their own rollback instead. Either
+            // way the launch did not happen, so release the one-shot guard.
+            VitePlugin.alreadyStarted = false;
+            throw err;
+          }
         }, 'Preparing Vite bundles'),
         async () => {
           const pj = await readJson(
@@ -394,7 +379,7 @@ the generated files). Instead, it is ${JSON.stringify(pj.main)}.`);
   }
 
   // Main process, Preload scripts and Worker process, etc.
-  build = async (task?: ForgeListrTask<null>): Promise<Listr | void> => {
+  build = async (task?: ForgeListrTask<any>): Promise<Listr | void> => {
     const targets = this.config.build
       .map((spec, index) => ({ spec, index }))
       .filter(({ spec }) => spec.config);
@@ -424,30 +409,53 @@ the generated files). Instead, it is ${JSON.stringify(pj.main)}.`);
       targets.map(({ spec, index }) => ({
         title: `Building ${styleText('green', entryToDisplay(spec.entry))} target`,
         task: async () => {
+          // Bind the watcher to this target's generation before spawning it.
+          // A later restart of the target bumps the generation, at which point
+          // reload requests arriving from this subprocess become no-ops.
+          const target = `build:${index}`;
+          const generation = this.devLifecycle.nextGeneration(target);
           const { child, firstBuild } = spawnViteBuildWatch(
             this.serializableConfig,
             index,
             this.projectDir,
             viteDevServerUrls,
             () => {
-              for (const server of this.servers) {
-                server.ws.send({ type: 'full-reload' });
+              if (!this.devLifecycle.isCurrentGeneration(target, generation)) {
+                d(
+                  'ignoring reload-renderers from a superseded watch subprocess generation',
+                );
+                return;
               }
+              this.devLifecycle.reloadCurrentServers({
+                type: 'full-reload',
+              });
             },
           );
-          this.watchChildren.push(child);
-          await firstBuild;
+          this.devLifecycle.addWatcher(target, generation, child);
+          try {
+            await firstBuild;
+          } catch (err) {
+            // A watcher whose first build failed will exit on its own, but it
+            // may still be alive when listr2 reports the failure. Remove and
+            // kill it explicitly so the outer preStart rollback cannot miss
+            // it, and no watcher is ever orphaned by a validation error.
+            await this.devLifecycle.removeWatcher(child);
+            throw err;
+          }
         },
       })),
       {
         concurrent: this.config.concurrent ?? true,
-        exitOnError: false,
+        // A failed first build must reject the listr run so preStart rolls the
+        // whole launch back instead of starting the app against missing
+        // bundles.
+        exitOnError: true,
       },
     );
   };
 
   // Renderer process
-  buildRenderer = async (task?: ForgeListrTask<null>) => {
+  buildRenderer = async (task?: ForgeListrTask<any>) => {
     if (this.isProd) {
       const targets = this.config.renderer
         .map((spec, index) => ({ spec, index }))
@@ -490,22 +498,99 @@ the generated files). Instead, it is ${JSON.stringify(pj.main)}.`);
     );
   };
 
-  launchRendererDevServers = async (task?: ForgeListrTask<null>) => {
+  /**
+   * Builds the two-phase preStart task list. Kept as a typed helper so the
+   * lifecycle wiring stays in one place.
+   *
+   * The task bodies return the nested Listr unchanged: listr2 only runs a
+   * nested task list when its task resolves to the Listr instance, so merely
+   * awaiting it would silently skip it. Every phase carries a rollback that
+   * tears down every resource the launch started, which is how a
+   * config-validation error or a failed first build leaves no listening port
+   * or orphaned watcher behind. `stopAll` is idempotent, so both phases
+   * rolling back is harmless.
+   */
+  private createPreStartTasks<Ctx = never>(
+    task: ForgeListrTask<Ctx> | null,
+    launchServers: (subtask: ForgeListrTask<Ctx>) => Promise<unknown>,
+    buildBundles: (subtask: ForgeListrTask<Ctx>) => Promise<unknown>,
+  ) {
+    const rollback = async () => {
+      // The launch failed before the app spawned, so release the one-shot
+      // guard; otherwise a later `start()` in the same process would be a
+      // silent no-op.
+      VitePlugin.alreadyStarted = false;
+      await this.devLifecycle.stopAll();
+    };
+    return task?.newListr(
+      [
+        {
+          title: 'Launching Vite dev servers for renderer process code...',
+          task: async (_ctx, subtask) => {
+            const result = await launchServers(subtask);
+            subtask.title =
+              'Launched Vite dev servers for renderer process code';
+            return result;
+          },
+          rollback,
+          rendererOptions: {
+            persistentOutput: true,
+            timer: { ...PRESET_TIMER },
+          },
+        },
+        // The main process depends on the `server.port` of the renderer process, so the renderer process is run first.
+        {
+          title: 'Building main process and preload bundles...',
+          task: async (_ctx, subtask) => {
+            const result = await buildBundles(subtask);
+            subtask.title = 'Built main process and preload bundles';
+            return result;
+          },
+          rollback,
+          rendererOptions: {
+            persistentOutput: true,
+            timer: { ...PRESET_TIMER },
+          },
+        },
+      ],
+      // Fail the whole launch on the first failed phase so its rollback runs
+      // and the error keeps propagating instead of starting the app.
+      { concurrent: false, exitOnError: true },
+    );
+  }
+
+  launchRendererDevServers = async (task?: ForgeListrTask<any>) => {
     const rendererConfigs = await this.configGenerator.getRendererConfig();
     return task?.newListr(
-      rendererConfigs.map((userConfig) => ({
+      rendererConfigs.map((userConfig, index) => ({
         title: `Target ${styleText('cyan', path.basename(userConfig.build?.outDir ?? ''))}`,
         task: async (_ctx, subtask) => {
-          const viteDevServer = await vite.createServer({
-            configFile: false,
-            ...userConfig,
-          });
+          // Each renderer target owns a generation. A server created here is
+          // only ever reached by callbacks matching its generation, so once a
+          // target is restarted its old server can no longer fan out reloads.
+          const target = `renderer:${index}`;
+          const generation = this.devLifecycle.nextGeneration(target);
 
-          await viteDevServer.listen();
+          let viteDevServer: vite.ViteDevServer | undefined;
+          try {
+            viteDevServer = await vite.createServer({
+              configFile: false,
+              ...userConfig,
+            });
+            await viteDevServer.listen();
+          } catch (err) {
+            // `listen()` can reject after `createServer` succeeded, leaving an
+            // http server bound. Close whatever came up before the outer
+            // rollback runs, so no port survives a failed launch. When
+            // `createServer` itself rejects there is nothing to close.
+            await closeQuietly(viteDevServer);
+            throw err;
+          }
+
           const urls = getServerURLs(viteDevServer.resolvedUrls!);
           subtask.output = urls;
 
-          this.servers.push(viteDevServer);
+          this.devLifecycle.addServer(target, generation, viteDevServer);
 
           if (viteDevServer.httpServer) {
             // Make sure that `getDefines` in VitePlugin.ts gets the correct `server.port`. (#3198)
@@ -525,6 +610,9 @@ the generated files). Instead, it is ${JSON.stringify(pj.main)}.`);
           persistentOutput: true,
         },
       })),
+      // A server that fails to start must reject through every enclosing list
+      // so preStart rolls back the servers that already came up.
+      { exitOnError: true },
     );
   };
 
@@ -534,21 +622,28 @@ the generated files). Instead, it is ${JSON.stringify(pj.main)}.`);
   ): void => {
     d('handling process exit with:', options);
     if (options.cleanup) {
-      for (const child of this.watchChildren) {
-        d('killing vite watch subprocess');
-        child.kill();
-      }
-      this.watchChildren = [];
-
-      for (const server of this.servers) {
-        d('cleaning http server');
-        server.close();
-      }
-      this.servers = [];
+      // The `process.on('exit')` path cannot await, so teardown is fired
+      // without waiting here. `stopAll` empties the registries up front, so a
+      // second call (SIGINT racing the app's exit) is a no-op and every
+      // resource is torn down exactly once.
+      this.devLifecycle.stopAll().catch((stopErr) => {
+        if (stopErr) console.error(stopErr);
+      });
     }
     if (err) console.error(err.stack);
     if (options.exit) process.exit(0);
   };
+}
+
+async function closeQuietly(
+  server: vite.ViteDevServer | undefined,
+): Promise<void> {
+  if (!server) return;
+  try {
+    await server.close();
+  } catch (err) {
+    d('failed to close a partially started dev server:', err);
+  }
 }
 
 /**
