@@ -6,6 +6,7 @@ import {
   getElectronVersion,
   listrCompatibleRebuildHook,
 } from '@electron-forge/core-utils';
+import { beginCancellationGeneration } from '@electron-forge/core-utils/cancellation';
 import {
   requestAppRestart,
   setAppRestartHandler,
@@ -90,6 +91,11 @@ export default autoTrace(
     // is only certain once the logger has started (the UI may fail to load and
     // fall back to plain output), so this is settled after `logger.start()`.
     let readsRestartCommand = false;
+
+    // The app this command spawns — and respawns on every restart — is bound
+    // to one cancellation generation, so a single Ctrl+C tears it down
+    // exactly once, whichever incarnation is running at the time.
+    const generation = beginCancellationGeneration();
 
     const listrOptions: ForgeListrOptions<StartContext> = {
       concurrent: false,
@@ -337,6 +343,9 @@ export default autoTrace(
       const spawned = await forgeSpawn();
       // When the child app is closed we should stop listening for stdin
       if (spawned) {
+        // Bound to the command's cancellation generation: if the command is
+        // cancelled, this child is signalled and reaped before the CLI exits.
+        generation.trackProcess(spawned);
         // `restarted` is non-optional on `ElectronProcess`, so don't leave it
         // `undefined` until the first restart.
         spawned.restarted = false;

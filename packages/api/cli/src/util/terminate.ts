@@ -1,5 +1,9 @@
 import { styleText } from 'node:util';
 
+import { cancelActiveGeneration } from '@electron-forge/core-utils/cancellation';
+
+import { exitCodeForSignal } from './exit-code.js';
+
 function redConsoleError(msg: string) {
   console.error(styleText('red', msg));
 }
@@ -34,3 +38,21 @@ process.on('uncaughtException', (err) => {
   }
   process.exit(1);
 });
+
+let terminating = false;
+
+// Ctrl+C (or SIGTERM) tears down whatever the running command is bound to —
+// the Electron app it spawned, the temporary directories packaging is
+// writing — exactly once, and the exit code says *signal*, not success.
+for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+  process.on(signal, () => {
+    // A second signal while cleanup is still running forces the exit.
+    if (terminating) {
+      process.exit(exitCodeForSignal(signal));
+    }
+    terminating = true;
+    void cancelActiveGeneration({ signal }).finally(() => {
+      process.exit(exitCodeForSignal(signal));
+    });
+  });
+}

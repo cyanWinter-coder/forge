@@ -4,6 +4,7 @@ import { ElectronProcess } from '@electron-forge/shared-types';
 import { Option, program } from 'commander';
 
 import './util/terminate.js';
+import { exitCodeForSignal } from './util/exit-code.js';
 import packageJSON from '../package.json' with { type: 'json' };
 
 (async () => {
@@ -84,22 +85,28 @@ import packageJSON from '../package.json' with { type: 'json' };
     const listenForExit = (child: ElectronProcess) => {
       // Why: changing to const causes TypeScript compilation to fail.
       /* eslint-disable prefer-const */
-      let onExit: NodeJS.ExitListener;
+      let onExit: (code: number | null, signal: NodeJS.Signals | null) => void;
       let onRestart: (newChild: ElectronProcess) => void;
       /* eslint-enable prefer-const */
       const removeListeners = () => {
         child.removeListener('exit', onExit);
         child.removeListener('restarted', onRestart);
       };
-      onExit = (code: number) => {
+      onExit = (code, signal) => {
         removeListeners();
         // `child`, not `spawned`: the first child's `restarted` flag stays true
         // forever, so using it would ignore every exit after the first restart.
         if (child.restarted) return;
-        if (code !== 0) {
-          process.exit(code);
+        if (signal) {
+          // The app was killed by a signal: report the signal's exit code
+          // rather than success (`code` is null here, which `process.exit`
+          // would read as 0).
+          process.exit(exitCodeForSignal(signal));
+        } else if (code !== 0) {
+          process.exit(code ?? 1);
+        } else {
+          resolve();
         }
-        resolve();
       };
       onRestart = (newChild: ElectronProcess) => {
         removeListeners();

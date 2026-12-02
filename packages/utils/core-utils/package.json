@@ -8,6 +8,7 @@
   "license": "MIT",
   "exports": {
     ".": "./dist/index.js",
+    "./cancellation": "./dist/cancellation.js",
     "./restart": "./dist/restart.js"
   },
   "typings": "dist/index.d.ts",

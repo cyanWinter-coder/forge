@@ -1,4 +1,5 @@
 import fs, { glob } from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { styleText } from 'node:util';
 
@@ -16,6 +17,7 @@ import {
   listrCompatibleRebuildHook,
   writeJson,
 } from '@electron-forge/core-utils';
+import { beginCancellationGeneration } from '@electron-forge/core-utils/cancellation';
 import {
   ForgeArch,
   ForgeListrTask,
@@ -120,6 +122,11 @@ export const listrPackage = (
     forgeConfig: providedForgeConfig,
   }: ListrPackageOptions,
 ) => {
+  // Each run of the package command is a fresh cancellation generation: the
+  // temporary output directory created below is bound to it, so a single
+  // Ctrl+C removes exactly what this run created — and does so exactly once.
+  const generation = beginCancellationGeneration();
+
   const runner = new Listr<PackageContext>(
     [
       {
@@ -414,6 +421,23 @@ export const listrPackage = (
             // instead of an opaque download 404.
             const targetArchs = parseArchs(platform, arch, electronVersion);
 
+            // The packager builds each target in a temporary staging
+            // directory and only moves it into `out` once the target is
+            // done, so a cancelled command would otherwise leave those
+            // directories behind. Give it a temporary base of our own —
+            // unless the user configured one themselves — and bind that base
+            // to this command's cancellation generation.
+            let ownedTempDir: string | undefined;
+            if (
+              forgeConfig.packagerConfig.tmpdir === undefined &&
+              !process.env.ELECTRON_PACKAGER_TMP_DIR
+            ) {
+              ownedTempDir = await fs.mkdtemp(
+                path.join(os.tmpdir(), 'electron-forge-packager-'),
+              );
+              generation.trackDirectory(ownedTempDir);
+            }
+
             const packageOpts: PackagerOptions = {
               asar: false,
               overwrite: true,
@@ -432,6 +456,7 @@ export const listrPackage = (
               afterPrune: serialHooks(afterPruneHooks),
               out: calculatedOutDir,
               electronVersion,
+              ...(ownedTempDir ? { tmpdir: ownedTempDir } : {}),
             };
 
             if (packageOpts.all) {
@@ -459,6 +484,30 @@ export const listrPackage = (
             d('packaging with options', packageOpts);
 
             ctx.packagerPromise = packager(packageOpts);
+
+            if (ownedTempDir) {
+              const tempDir = ownedTempDir;
+              // Once packaging has resolved, every target has been moved out
+              // of the temporary base and the base itself can go. Only on
+              // success: on failure its contents are the only record of how
+              // far packaging got.
+              ctx.packagerPromise = ctx.packagerPromise.then(
+                async (outputPaths) => {
+                  generation.untrackDirectory(tempDir);
+                  await fs
+                    .rm(tempDir, { force: true, recursive: true })
+                    .catch((err) => {
+                      d(
+                        'failed to remove temporary packager directory %s',
+                        tempDir,
+                        err,
+                      );
+                    });
+                  return outputPaths;
+                },
+              );
+            }
+
             // Handle error by failing this task
             // rejects is populated by the reject handlers for every
             // signal based promise in every subtask

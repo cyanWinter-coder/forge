@@ -3,6 +3,10 @@ import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 
 import { requestAppRestart } from '@electron-forge/core-utils/restart';
+import {
+  cancelActiveGeneration,
+  getActiveCancellationGeneration,
+} from '@electron-forge/core-utils/cancellation';
 import { ElectronProcess } from '@electron-forge/shared-types';
 import { ensureSharedLogger } from '@electron-forge/multi-logger';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -276,6 +280,24 @@ describe('start', () => {
 
       child.emit('exit', 0);
       expect(fakeLogger.stop).toHaveBeenCalledOnce();
+    });
+
+    it('binds the spawned app to the command cancellation generation', async () => {
+      const child = childWithOutput();
+      vi.mocked(child.kill).mockImplementation(() => {
+        child.emit('close');
+        return true;
+      });
+      vi.mocked(spawn).mockReturnValueOnce(child);
+
+      await start({ dir: import.meta.dirname, interactive: false });
+
+      // What the CLI does when Ctrl+C arrives while the app is running.
+      const generation = getActiveCancellationGeneration();
+      expect(generation).not.toBeNull();
+      await cancelActiveGeneration({ signal: 'SIGINT' });
+      expect(child.kill).toHaveBeenCalledWith('SIGINT');
+      expect(getActiveCancellationGeneration()).toBeNull();
     });
 
     it("signals the app before a plugin's SIGINT handler can exit Forge", async () => {
