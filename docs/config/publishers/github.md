@@ -51,6 +51,12 @@ See the [Controlling permissions for GITHUB\_TOKEN](https://docs.github.com/en/a
 
 You can use this target to publish to GitHub Enterprise using the host configuration options of `octokitOptions`. Check out the configuration options linked above.
 
+### Partial failures and retries
+
+All artifacts are validated (they must exist, be regular files and be non-empty) before the release is looked up or created, so a broken make output can never leave an empty release behind. Each asset upload is retried up to `uploadRetries` times (default 2) with exponential backoff; an upload interrupted partway through therefore succeeds on the next attempt instead of failing the whole release.
+
+If an upload still fails after every retry, the publisher rolls back the assets uploaded during that publish call and, when the call itself created the release and it holds no other assets, deletes the empty release as well. Pre-existing releases and assets are never removed. Set `onUploadFailure` to `"keep"` to leave uploaded assets in place for a manual follow-up run. Re-running the release afterwards skips the assets that are already present (unless `force` is set) and uploads the rest. Every successful run ends with a summary of how many assets were uploaded and skipped.
+
 ### Auto updating from GitHub
 
 Updating from a GitHub release for a **public** repository is as simple as adding the [`update-electron-app`](https://github.com/electron/update-electron-app) module to your app's main process.

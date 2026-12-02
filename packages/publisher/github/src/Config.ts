@@ -51,4 +51,20 @@ export interface PublisherGitHubConfig {
    * Whether to automatically generate release notes for the release
    */
   generateReleaseNotes?: boolean;
+  /**
+   * Number of times to retry a failed asset upload before giving up. Each
+   * retry re-uploads the whole asset, so an upload interrupted partway
+   * through resumes the release run on the next attempt instead of leaving
+   * a half-published release behind. Defaults to 2.
+   */
+  uploadRetries?: number;
+  /**
+   * What to do with the assets uploaded during this publish call when an
+   * upload fails after every retry. Defaults to `"rollback"`, which deletes
+   * the assets this call uploaded (and the release itself when this call
+   * created it and it holds no other assets), so a failed multi-platform
+   * publish can be re-run cleanly. Set to `"keep"` to leave them in place
+   * for a manual follow-up run.
+   */
+  onUploadFailure?: 'rollback' | 'keep';
 }
