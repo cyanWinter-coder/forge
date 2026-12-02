@@ -23,8 +23,9 @@ describe('init-git', () => {
   });
 
   it('creates Git repository when run inside non-Git directory', async () => {
-    await initGit(dir);
+    const initialized = await initGit(dir);
     const gitDir = path.join(dir, '.git');
+    expect(initialized, 'whether initGit created the repository').toEqual(true);
     expect(
       fs.existsSync(gitDir),
       'the .git directory inside the folder',
@@ -39,11 +40,14 @@ describe('init-git', () => {
     const statBefore = await fs.promises.lstat(config);
     const before = statBefore.mtimeMs;
 
-    await initGit(dir);
+    const initialized = await initGit(dir);
 
     const statAfter = await fs.promises.lstat(config);
     const after = statAfter.mtimeMs;
 
+    expect(initialized, 'whether initGit created the repository').toEqual(
+      false,
+    );
     expect(after, 'the config file in the repository').toEqual(before);
   });
 

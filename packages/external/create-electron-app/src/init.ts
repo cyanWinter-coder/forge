@@ -16,6 +16,11 @@ import { Listr } from 'listr2';
 import semver from 'semver';
 
 import { findTemplate } from './init-scripts/find-template.js';
+import {
+  commitCheckpoint,
+  rollbackInit,
+  snapshotDirectory,
+} from './init-scripts/init-checkpoint.js';
 import { initDirectory } from './init-scripts/init-directory.js';
 import { initGit } from './init-scripts/init-git.js';
 import { initLink } from './init-scripts/init-link.js';
@@ -103,6 +108,20 @@ export async function init({
 }: InitOptions): Promise<void> {
   d(`Initializing in: ${dir}`);
 
+  // Snapshot the pre-init state so a failed run can roll back only the
+  // content it created. `null` means the directory did not exist yet, and
+  // `undefined` means the state could not be determined (do not roll back).
+  let preInitSnapshot: Set<string> | null | undefined;
+  try {
+    preInitSnapshot = fs.existsSync(dir) ? await snapshotDirectory(dir) : null;
+  } catch (err) {
+    d('failed to snapshot the pre-init state:', err);
+    preInitSnapshot = undefined;
+  }
+  const checkpoint: { baseline?: string; enabled: boolean } = {
+    enabled: false,
+  };
+
   const runner = new Listr<{
     templateModule: ForgeTemplate;
     pm: PMDetails;
@@ -152,6 +171,12 @@ export async function init({
         rendererOptions: { persistentOutput: true },
       },
       {
+        title: 'Preparing template',
+        task: async ({ templateModule }) => {
+          await validateTemplate(template, templateModule);
+        },
+      },
+      {
         title: 'Initializing directory',
         task: async (_, task) => {
           await initDirectory(dir, task, force);
@@ -162,13 +187,16 @@ export async function init({
         title: 'Initializing git repository',
         enabled: !skipGit,
         task: async () => {
-          await initGit(dir);
-        },
-      },
-      {
-        title: 'Preparing template',
-        task: async ({ templateModule }) => {
-          await validateTemplate(template, templateModule);
+          const initialized = await initGit(dir);
+          if (initialized) {
+            // Only checkpoint repositories that Forge created itself, so
+            // commits never land in a user's pre-existing repository.
+            const ref = await commitCheckpoint(dir, 'chore: initial commit');
+            if (ref) {
+              checkpoint.baseline = ref;
+              checkpoint.enabled = true;
+            }
+          }
         },
       },
       {
@@ -184,6 +212,13 @@ export async function init({
               return task.newListr(tasks, { concurrent: false });
             }
           }
+        },
+      },
+      {
+        title: 'Committing checkpoint',
+        enabled: () => checkpoint.enabled,
+        task: async () => {
+          await commitCheckpoint(dir, `chore: scaffold ${template} template`);
         },
       },
       {
@@ -276,6 +311,13 @@ export async function init({
           );
         },
       },
+      {
+        title: 'Committing checkpoint',
+        enabled: () => checkpoint.enabled,
+        task: async () => {
+          await commitCheckpoint(dir, 'chore: install dependencies');
+        },
+      },
     ],
     {
       concurrent: false,
@@ -285,5 +327,15 @@ export async function init({
     },
   );
 
-  await runner.run();
+  try {
+    await runner.run();
+  } catch (err) {
+    d('init failed, rolling back the content created during this run');
+    try {
+      await rollbackInit(dir, preInitSnapshot, checkpoint.baseline);
+    } catch (rollbackErr) {
+      d('rollback failed:', rollbackErr);
+    }
+    throw err;
+  }
 }

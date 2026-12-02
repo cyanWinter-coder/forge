@@ -4,8 +4,8 @@ import debug from 'debug';
 
 const d = debug('electron-forge:init:git');
 
-export const initGit = async (dir: string): Promise<void> => {
-  await new Promise<void>((resolve, reject) => {
+export const initGit = async (dir: string): Promise<boolean> => {
+  return new Promise<boolean>((resolve, reject) => {
     exec(
       'git rev-parse --show-toplevel',
       {
@@ -16,11 +16,11 @@ export const initGit = async (dir: string): Promise<void> => {
           // not run within a Git repository
           d('executing "git init" in directory:', dir);
           exec('git init', { cwd: dir }, (initErr) =>
-            initErr ? reject(initErr) : resolve(),
+            initErr ? reject(initErr) : resolve(true),
           );
         } else {
           d('.git directory already exists, skipping git initialization');
-          resolve();
+          resolve(false);
         }
       },
     );
